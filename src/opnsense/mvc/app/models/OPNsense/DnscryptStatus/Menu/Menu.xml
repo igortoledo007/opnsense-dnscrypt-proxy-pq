@@ -1,0 +1,7 @@
+<menu>
+    <Services>
+        <DNSCrypt-Proxy>
+            <Status VisibleName="Status" order="15" url="/ui/dnscryptstatus/"/>
+        </DNSCrypt-Proxy>
+    </Services>
+</menu>

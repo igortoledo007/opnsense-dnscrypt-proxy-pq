@@ -1,0 +1,422 @@
+diff -ruN a/dnscrypt-proxy/common.go b/dnscrypt-proxy/common.go
+--- a/dnscrypt-proxy/common.go
++++ b/dnscrypt-proxy/common.go
+@@ -39,10 +39,13 @@
+ )
+ 
+ var (
+-	CertMagic               = [4]byte{0x44, 0x4e, 0x53, 0x43}
+-	ServerMagic             = [8]byte{0x72, 0x36, 0x66, 0x6e, 0x76, 0x57, 0x6a, 0x38}
+-	MinDNSPacketSize        = 12 + 5
+-	MaxDNSPacketSize        = 4096
++	CertMagic        = [4]byte{0x44, 0x4e, 0x53, 0x43}
++	ServerMagic      = [8]byte{0x72, 0x36, 0x66, 0x6e, 0x76, 0x57, 0x6a, 0x38}
++	MinDNSPacketSize = 12 + 5
++	MaxDNSPacketSize = 4096
++	// Largest response accepted over a stream transport (TCP, DoH, ODoH)
++	// and relayed to a TCP client: the limit of the 2-octet length prefix.
++	MaxDNSTCPPacketSize     = 65535
+ 	MaxDNSUDPPacketSize     = 4096
+ 	MaxDNSUDPSafePacketSize = 1252
+ 	InitialMinQuestionSize  = 512
+@@ -70,6 +73,7 @@
+ }
+ 
+ func ReadPrefixed(conn net.Conn) ([]byte, error) {
++	// most responses are small: the buffer only grows when the length prefix asks for it
+ 	buf := make([]byte, 2+MaxDNSPacketSize)
+ 	packetLength, pos := -1, 0
+ 	for {
+@@ -80,12 +84,17 @@
+ 		pos += readnb
+ 		if pos >= 2 && packetLength < 0 {
+ 			packetLength = int(binary.BigEndian.Uint16(buf[0:2]))
+-			if packetLength > MaxDNSPacketSize-1 {
++			if packetLength > MaxDNSTCPPacketSize {
+ 				return buf, errors.New("Packet too large")
+ 			}
+ 			if packetLength < MinDNSPacketSize {
+ 				return buf, errors.New("Packet too short")
+ 			}
++			if 2+packetLength > len(buf) {
++				grown := make([]byte, 2+packetLength)
++				copy(grown, buf[:pos])
++				buf = grown
++			}
+ 		}
+ 		if packetLength >= 0 && pos >= 2+packetLength {
+ 			return buf[2 : 2+packetLength], nil
+diff -ruN a/dnscrypt-proxy/crypto.go b/dnscrypt-proxy/crypto.go
+--- a/dnscrypt-proxy/crypto.go
++++ b/dnscrypt-proxy/crypto.go
+@@ -232,7 +232,7 @@
+ 	serverMagicLen := len(ServerMagic)
+ 	responseHeaderLen := serverMagicLen + NonceSize
+ 	if len(encrypted) < responseHeaderLen+TagSize+int(MinDNSPacketSize) ||
+-		len(encrypted) > responseHeaderLen+TagSize+int(MaxDNSPacketSize) ||
++		len(encrypted) > responseHeaderLen+TagSize+int(MaxDNSTCPPacketSize) ||
+ 		!bytes.Equal(encrypted[:serverMagicLen], ServerMagic[:]) {
+ 		return encrypted, errors.New("Invalid message size or prefix")
+ 	}
+diff -ruN a/dnscrypt-proxy/key_exchange_status.go b/dnscrypt-proxy/key_exchange_status.go
+--- a/dnscrypt-proxy/key_exchange_status.go
++++ b/dnscrypt-proxy/key_exchange_status.go
+@@ -0,0 +1,150 @@
++package main
++
++import (
++	"crypto/tls"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++
++	"github.com/jedisct1/dlog"
++	stamps "github.com/jedisct1/go-dnsstamps"
++)
++
++// Which key exchange protects the traffic to every server, for a status page.
++// Only counters per server are kept: no query name, no client address.
++const (
++	keyExchangeStatusFile     = "key-exchange.json"
++	keyExchangeStatusInterval = 10 * time.Second
++)
++
++type keyExchangeEntry struct {
++	Proto       string `json:"proto"`
++	KeyExchange string `json:"key_exchange"`
++	PostQuantum bool   `json:"post_quantum"`
++	RTT         int    `json:"rtt"`
++	Queries     uint64 `json:"queries"`
++	PQQueries   uint64 `json:"pq_queries"`
++	TimeUs      uint64 `json:"time_us"` // answer time of all queries, added up
++	Failed      bool   `json:"failed"`
++	LastUse     int64  `json:"last_use"`
++}
++
++type keyExchangeStatus struct {
++	sync.Mutex
++	servers map[string]*keyExchangeEntry
++	started int64
++}
++
++var keyExchanges = keyExchangeStatus{servers: make(map[string]*keyExchangeEntry), started: time.Now().Unix()}
++
++func tlsKeyExchange(cs *tls.ConnectionState) (string, bool) {
++	if cs == nil || cs.CurveID == 0 {
++		return "", false
++	}
++	switch cs.CurveID {
++	case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024:
++		return cs.CurveID.String(), true
++	}
++	return cs.CurveID.String(), false
++}
++
++func dnscryptKeyExchange(construction CryptoConstruction) (string, bool) {
++	if construction == XWingPQ {
++		return "X-Wing", true
++	}
++	return "X25519", false
++}
++
++// note records the key exchange in use; an empty one keeps what was known.
++func (status *keyExchangeStatus) note(server *ServerInfo, keyExchange string, postQuantum bool, isQuery bool, elapsed time.Duration) {
++	status.Lock()
++	defer status.Unlock()
++	entry := status.servers[server.Name]
++	if entry == nil {
++		entry = &keyExchangeEntry{}
++		status.servers[server.Name] = entry
++	}
++	entry.Proto = server.Proto.String()
++	// a query always says what protected it; a probe without the information keeps what was known
++	if isQuery || len(keyExchange) > 0 {
++		entry.KeyExchange, entry.PostQuantum = keyExchange, postQuantum
++	}
++	if isQuery {
++		entry.Queries++
++		entry.TimeUs += uint64(max(elapsed, 0).Microseconds())
++		if postQuantum {
++			entry.PQQueries++
++		}
++		entry.LastUse = time.Now().Unix()
++	} else {
++		entry.RTT = server.initialRtt
++		entry.Failed = false
++	}
++}
++
++// noteFailure marks a server whose last check failed, until the next good one.
++func (status *keyExchangeStatus) noteFailure(name string) {
++	status.Lock()
++	defer status.Unlock()
++	if entry := status.servers[name]; entry != nil {
++		entry.Failed = true
++	}
++}
++
++func (status *keyExchangeStatus) noteServer(server *ServerInfo) {
++	keyExchange, postQuantum := server.keyExchange, server.postQuantum
++	if server.Proto == stamps.StampProtoTypeDNSCrypt {
++		keyExchange, postQuantum = dnscryptKeyExchange(server.CryptoConstruction)
++	}
++	status.note(server, keyExchange, postQuantum, false, 0)
++}
++
++func (status *keyExchangeStatus) snapshot() []byte {
++	status.Lock()
++	defer status.Unlock()
++	data, err := json.Marshal(map[string]any{
++		"version": AppVersion, "pid": os.Getpid(), "started": status.started, "updated": time.Now().Unix(),
++		"servers": status.servers,
++	})
++	if err != nil {
++		return nil
++	}
++	return data
++}
++
++// write replaces the file in one step. No fsync: the content is only good while
++// this process lives, and the reader rejects a file that stopped being updated.
++func (status *keyExchangeStatus) write(path string) error {
++	data := status.snapshot()
++	if data == nil {
++		return nil
++	}
++	tmp := path + ".tmp"
++	if err := os.WriteFile(tmp, data, 0o644); err != nil {
++		return err
++	}
++	return os.Rename(tmp, path)
++}
++
++// run writes on every tick, so the "updated" stamp tells a live file from a
++// leftover. An error is logged once and tried again: a full disk may get better.
++func (status *keyExchangeStatus) run() {
++	path, err := filepath.Abs(keyExchangeStatusFile)
++	if err != nil {
++		path = keyExchangeStatusFile
++	}
++	warned := false
++	for {
++		if err := status.write(path); err != nil {
++			if !warned {
++				dlog.Warnf("Unable to write [%s]: %v", path, err)
++			}
++			warned = true
++		} else {
++			warned = false
++		}
++		time.Sleep(keyExchangeStatusInterval)
++	}
++}
+diff -ruN a/dnscrypt-proxy/key_exchange_status_test.go b/dnscrypt-proxy/key_exchange_status_test.go
+--- a/dnscrypt-proxy/key_exchange_status_test.go
++++ b/dnscrypt-proxy/key_exchange_status_test.go
+@@ -0,0 +1,76 @@
++package main
++
++import (
++	"encoding/json"
++	"net"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	stamps "github.com/jedisct1/go-dnsstamps"
++)
++
++func TestKeyExchangeStatus(t *testing.T) {
++	status := keyExchangeStatus{servers: make(map[string]*keyExchangeEntry)}
++	server := &ServerInfo{Name: "a", Proto: stamps.StampProtoTypeDoH, initialRtt: 7, keyExchange: "X25519MLKEM768", postQuantum: true}
++	status.noteServer(server)
++	status.note(server, "X25519MLKEM768", true, true, 3*time.Millisecond)
++	status.note(server, "X25519", false, true, 5*time.Millisecond)
++	status.note(server, "", false, true, -time.Second)
++	entry := status.servers["a"]
++	if entry.Queries != 3 || entry.PQQueries != 1 || entry.PostQuantum || entry.KeyExchange != "" || entry.RTT != 7 || entry.TimeUs != 8000 {
++		t.Fatalf("unexpected entry: %+v", entry)
++	}
++	status.noteFailure("a")
++	status.noteFailure("unknown")
++	if !entry.Failed || len(status.servers) != 1 {
++		t.Fatal("failure not recorded, or an entry was created for an unknown server")
++	}
++	status.noteServer(server)
++	if entry.Failed || !entry.PostQuantum {
++		t.Fatalf("a good check must clear the failure: %+v", entry)
++	}
++	path := filepath.Join(t.TempDir(), "k.json")
++	if err := status.write(path); err != nil {
++		t.Fatal(err)
++	}
++	var back map[string]any
++	data, _ := os.ReadFile(path)
++	if json.Unmarshal(data, &back) != nil || back["updated"] == nil || back["pid"] == nil {
++		t.Fatalf("bad file: %s", data)
++	}
++	if err := status.write(filepath.Join(t.TempDir(), "missing", "k.json")); err == nil {
++		t.Fatal("writing into a missing directory must fail, not panic")
++	}
++}
++
++func TestReadPrefixedSizes(t *testing.T) {
++	for _, size := range []int{MinDNSPacketSize, 512, MaxDNSPacketSize, MaxDNSPacketSize + 1, 5171, MaxDNSTCPPacketSize} {
++		client, server := net.Pipe()
++		go func() {
++			packet := make([]byte, 2+size)
++			packet[0], packet[1] = byte(size>>8), byte(size)
++			for i := 2; i < len(packet); i++ {
++				packet[i] = byte(i)
++			}
++			// in pieces, as a network would deliver it
++			for len(packet) > 0 {
++				n := min(len(packet), 1400)
++				server.Write(packet[:n])
++				packet = packet[n:]
++			}
++			server.Close()
++		}()
++		got, err := ReadPrefixed(client)
++		if err != nil || len(got) != size {
++			t.Fatalf("size %d: got %d, %v", size, len(got), err)
++		}
++		for i := range got {
++			if got[i] != byte(i+2) {
++				t.Fatalf("size %d: byte %d differs", size, i)
++			}
++		}
++		client.Close()
++	}
++}
+diff -ruN a/dnscrypt-proxy/proxy.go b/dnscrypt-proxy/proxy.go
+--- a/dnscrypt-proxy/proxy.go
++++ b/dnscrypt-proxy/proxy.go
+@@ -326,6 +326,7 @@
+ 			dlog.Fatal(err)
+ 		}
+ 	}
++	go keyExchanges.run()
+ 	liveServers, err := proxy.serversInfo.refresh(proxy)
+ 	if liveServers > 0 {
+ 		proxy.certIgnoreTimestamp = false
+@@ -964,7 +965,7 @@
+ 	}
+ 
+ 	// Validate the response before sending
+-	if len(response) < MinDNSPacketSize || len(response) > MaxDNSPacketSize {
++	if len(response) < MinDNSPacketSize || len(response) > MaxDNSTCPPacketSize {
+ 		if len(response) == 0 {
+ 			pluginsState.returnCode = PluginsReturnCodeNotReady
+ 		} else {
+diff -ruN a/dnscrypt-proxy/query_processing.go b/dnscrypt-proxy/query_processing.go
+--- a/dnscrypt-proxy/query_processing.go
++++ b/dnscrypt-proxy/query_processing.go
+@@ -58,6 +58,7 @@
+ 	}
+ 
+ 	serverInfo.noticeBegin(proxy)
++	began := time.Now()
+ 	var response []byte
+ 
+ 	if serverProto == "udp" {
+@@ -98,6 +99,8 @@
+ 		return nil, err
+ 	}
+ 
++	keyExchange, postQuantum := dnscryptKeyExchange(serverInfo.CryptoConstruction)
++	keyExchanges.note(serverInfo, keyExchange, postQuantum, true, time.Since(began))
+ 	return response, nil
+ }
+ 
+@@ -125,6 +128,7 @@
+ 	tid := TransactionID(query)
+ 	SetTransactionID(query, 0)
+ 	serverInfo.noticeBegin(proxy)
++	began := time.Now()
+ 	serverResponse, _, tls, _, err := proxy.xTransport.DoHQuery(serverInfo.useGet, serverInfo.URL, query, proxy.timeout)
+ 	SetTransactionID(query, tid)
+ 
+@@ -135,6 +139,8 @@
+ 		if len(response) >= MinDNSPacketSize {
+ 			SetTransactionID(response, tid)
+ 		}
++		keyExchange, postQuantum := tlsKeyExchange(tls)
++		keyExchanges.note(serverInfo, keyExchange, postQuantum, true, time.Since(began))
+ 		return response, nil
+ 	}
+ 
+@@ -307,7 +313,7 @@
+ 		return nil, err
+ 	}
+ 
+-	if len(response) < MinDNSPacketSize || len(response) > MaxDNSPacketSize {
++	if len(response) < MinDNSPacketSize || len(response) > MaxDNSTCPPacketSize {
+ 		pluginsState.returnCode = PluginsReturnCodeParseError
+ 		pluginsState.ApplyLoggingPlugins(&proxy.pluginsGlobals)
+ 		serverInfo.noticeFailure(proxy)
+@@ -375,7 +381,7 @@
+ 	clientAddr *net.Addr,
+ 	clientPc net.Conn,
+ ) {
+-	if len(response) < MinDNSPacketSize || len(response) > MaxDNSPacketSize {
++	if len(response) < MinDNSPacketSize || len(response) > MaxDNSTCPPacketSize {
+ 		if len(response) == 0 {
+ 			pluginsState.returnCode = PluginsReturnCodeNotReady
+ 		} else {
+diff -ruN a/dnscrypt-proxy/serversInfo.go b/dnscrypt-proxy/serversInfo.go
+--- a/dnscrypt-proxy/serversInfo.go
++++ b/dnscrypt-proxy/serversInfo.go
+@@ -67,6 +67,8 @@
+ 	Proto              stamps.StampProtoType
+ 	useGet             bool
+ 	odohTargetConfigs  []ODoHTargetConfig
++	keyExchange        string // TLS group of the last probe
++	postQuantum        bool
+ 
+ 	// WP2 strategy fields
+ 	totalQueries   uint64    // Total queries sent to this server
+@@ -282,6 +284,7 @@
+ 	serversInfo.RUnlock()
+ 	newServer, err := fetchServerInfo(proxy, name, stamp, isNew)
+ 	if err != nil {
++		keyExchanges.noteFailure(name)
+ 		return err
+ 	}
+ 	if name != newServer.Name {
+@@ -305,6 +308,7 @@
+ 	}
+ 	serversInfo.Unlock()
+ 	proxy.cryptoKeyMu.RUnlock()
++	keyExchanges.noteServer(&newServer)
+ 	if !found {
+ 		proxy.serversInfo.registerServer(name, stamp)
+ 	}
+@@ -1056,14 +1060,17 @@
+ 	} else {
+ 		dlog.Infof("[%s] OK (DoH) - rtt: %dms", name, xrtt)
+ 	}
++	keyExchange, postQuantum := tlsKeyExchange(tls)
+ 	return ServerInfo{
+-		Proto:      stamps.StampProtoTypeDoH,
+-		Name:       name,
+-		Timeout:    proxy.timeout,
+-		URL:        url,
+-		HostName:   stamp.ProviderName,
+-		initialRtt: xrtt,
+-		useGet:     useGet,
++		Proto:       stamps.StampProtoTypeDoH,
++		Name:        name,
++		Timeout:     proxy.timeout,
++		URL:         url,
++		HostName:    stamp.ProviderName,
++		initialRtt:  xrtt,
++		useGet:      useGet,
++		keyExchange: keyExchange,
++		postQuantum: postQuantum,
+ 	}, nil
+ }
+ 

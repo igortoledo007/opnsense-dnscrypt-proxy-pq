@@ -1,0 +1,9 @@
+<acl>
+    <page-services-dnscryptproxy-status>
+        <name>Services: DNSCrypt-Proxy: Status</name>
+        <patterns>
+            <pattern>ui/dnscryptstatus/*</pattern>
+            <pattern>api/dnscryptstatus/*</pattern>
+        </patterns>
+    </page-services-dnscryptproxy-status>
+</acl>
