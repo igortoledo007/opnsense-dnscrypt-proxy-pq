@@ -42,10 +42,17 @@ The patch does two things:
 ## Installation
 
 Needs the `os-dnscrypt-proxy` plugin, already configured and working. On the firewall, as root (console or SSH,
-option 8):
+option 8), one line:
 
 ```sh
-V=2.1.22-1
+fetch -o - https://raw.githubusercontent.com/igortoledo007/opnsense-dnscrypt-proxy-pq/main/get.sh | sh
+```
+
+[get.sh](get.sh) downloads the release, checks it against the checksum written in the script and runs the installer.
+The same thing by hand:
+
+```sh
+V=2.1.22-2
 cd /tmp
 fetch https://github.com/igortoledo007/opnsense-dnscrypt-proxy-pq/releases/download/v$V/dnscrypt-proxy-pq-$V-freebsd-amd64.tar.gz
 fetch https://github.com/igortoledo007/opnsense-dnscrypt-proxy-pq/releases/download/v$V/dnscrypt-proxy-pq-$V-freebsd-amd64.tar.gz.sha256
@@ -71,8 +78,10 @@ cat /usr/local/etc/dnscrypt-proxy/key-exchange.json       # appears after the fi
 ## Removal
 
 ```sh
-sh /tmp/dnscrypt-proxy-pq-$V-freebsd-amd64/install.sh --remove
+fetch -o - https://raw.githubusercontent.com/igortoledo007/opnsense-dnscrypt-proxy-pq/main/get.sh | sh -s -- --remove
 ```
+
+or, from the unpacked release, `sh /tmp/dnscrypt-proxy-pq-$V-freebsd-amd64/install.sh --remove`.
 
 This restores the original binary and removes the page. Without the `.orig` file,
 `pkg install -f dnscrypt-proxy2` brings the packaged binary back.
