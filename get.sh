@@ -1,6 +1,6 @@
 #!/bin/sh
 # dnscrypt-proxy 2.1.22 with post-quantum key exchange and the Status page, for OPNsense:
-# fetch the release, check it, run its installer.
+# fetch the release, check its checksum and signature, run its installer.
 #   fetch -o - https://raw.githubusercontent.com/igortoledo007/opnsense-dnscrypt-proxy-pq/main/get.sh | sh
 # Undo:
 #   fetch -o - https://raw.githubusercontent.com/igortoledo007/opnsense-dnscrypt-proxy-pq/main/get.sh | sh -s -- --remove
@@ -19,6 +19,14 @@ main() {
 	trap 'rm -rf "$T"' EXIT
 	fetch -q -o "$T/$N.tar.gz" "$BASE/$N.tar.gz" || { echo "download failed, nothing changed" >&2; exit 1; }
 	[ "$(sha256 -q "$T/$N.tar.gz")" = "$SUM" ] || { echo "checksum mismatch, nothing changed" >&2; exit 1; }
+	cat > "$T/key.pub" <<'K'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAREC5dtDOdk/MozojF0euFaIPoYYZGL3adwAAQ+egTV8=
+-----END PUBLIC KEY-----
+K
+	fetch -q -o "$T/$N.tar.gz.sig" "$BASE/$N.tar.gz.sig" || { echo "signature download failed, nothing changed" >&2; exit 1; }
+	openssl pkeyutl -verify -rawin -pubin -inkey "$T/key.pub" -in "$T/$N.tar.gz" -sigfile "$T/$N.tar.gz.sig" >/dev/null 2>&1 ||
+		{ echo "signature check failed, nothing changed" >&2; exit 1; }
 	tar xzf "$T/$N.tar.gz" -C "$T" || exit 1
 	sh "$T/$N/install.sh" "$@" || exit 1
 	if pkg info -e os-cache; then configctl webgui restart >/dev/null 2>&1; fi
