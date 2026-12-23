@@ -1,6 +1,6 @@
 # opnsense-dnscrypt-proxy-pq
 
-[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=igortoledo007_opnsense-dnscrypt-proxy-pq&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=igortoledo007_opnsense-dnscrypt-proxy-pq)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=igortoledo007_opnsense-dnscrypt-proxy-pq&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=igortoledo007_opnsense-dnscrypt-proxy-pq) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/igortoledo007/opnsense-dnscrypt-proxy-pq/badge)](https://scorecard.dev/viewer/?uri=github.com/igortoledo007/opnsense-dnscrypt-proxy-pq)
 
 dnscrypt-proxy **2.1.22** for OPNsense, with post-quantum key exchange, and a page that shows which key exchange each
 upstream server is using: **Services: DNSCrypt-Proxy: Status**.
